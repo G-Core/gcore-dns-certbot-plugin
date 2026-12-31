@@ -85,7 +85,7 @@ class Authenticator(dns_common.DNSAuthenticator):
         self._get_client().add_txt_record(domain, validation_name, validation, self.ttl)
 
     def _cleanup(self, domain: str, validation_name: str, validation: str) -> None:
-        self._get_client().del_txt_record(domain, validation_name)
+        self._get_client().del_txt_record(domain, validation_name, validation)
 
     def _get_client(self) -> "_GCoreClient":
         if not self.credentials:  # pragma: no cover
@@ -146,9 +146,14 @@ class _GCoreClient:
             )
         logger.debug('Successfully added TXT record with record_name: %s', record_name)
 
-    def del_txt_record(self, domain: str, record_name: str) -> None:
+    def del_txt_record(self, domain: str, record_name: str, record_content: Optional[str] = None) -> None:
         """
-        Delete a TXT record using the supplied information.
+        Delete a TXT record value using the supplied information.
+
+        Only the given value is removed; other values in the same RRset (for example a
+        concurrent challenge for the apex and the wildcard, or another service's
+        verification record) are kept. The RRset is deleted only when no values remain.
+        Without ``record_content`` the whole RRset is deleted (previous behaviour).
 
         :param str domain: The domain to use for verification.
         :param str record_name: The record name (typically beginning with '_acme-challenge.').
@@ -156,12 +161,32 @@ class _GCoreClient:
         """
         try:
             domain = self._find_zone_name(domain)
-            self.gcore.record_get(domain, record_name, self.record_type)
+            record = self.gcore.record_get(domain, record_name, self.record_type)
         except (api_gcore.GCoreNotFoundException, api_gcore.GCoreConflictException) as err:
             logger.debug('Encountered error finding zone_id during deletion: %s', err)
             return
-        self.gcore.record_delete(domain, record_name, self.record_type)
-        logger.debug('Successfully deleted TXT record.')
+
+        if record_content is None:
+            self.gcore.record_delete(domain, record_name, self.record_type)
+            logger.debug('Successfully deleted TXT record.')
+            return
+
+        resource_records = (record or {}).get('resource_records') or []
+        remaining = [rr for rr in resource_records if record_content not in (rr.get('content') or [])]
+        if len(remaining) == len(resource_records):
+            logger.debug('TXT value not found in %s, nothing to delete.', record_name)
+            return
+
+        if not remaining:
+            self.gcore.record_delete(domain, record_name, self.record_type)
+            logger.debug('Successfully deleted TXT record.')
+            return
+
+        data = {'resource_records': remaining}
+        if 'ttl' in record:
+            data['ttl'] = record['ttl']
+        self.gcore.record_update(domain, record_name, self.record_type, data=data)
+        logger.debug('Removed challenge value from TXT record, kept %d other value(s).', len(remaining))
 
     @classmethod
     def _data_for_txt(cls, ttl, contents: list) -> dict:
