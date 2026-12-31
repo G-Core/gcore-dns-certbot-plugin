@@ -58,3 +58,61 @@ def test_data_for_txt(in_data, out_data):
 def test_find_zone_name_success(record_payload, subdomain, mock_auth, mock_get_zones):
     # check
     assert _GCoreClient(token='test')._find_zone_name(subdomain) == record_payload['domain']
+
+
+def _rrset_url(record_payload):
+    from certbot_dns_gcore.api_gcore import GCoreClient
+    return (f'{GCoreClient._dns_api_url}/{GCoreClient._root_zones}/'
+            f'{record_payload["domain"]}/{record_payload["record_name"]}/TXT')
+
+
+@responses.activate
+def test_del_txt_record_keeps_other_values(record_payload, rrset_exists_two_records, mock_auth, mock_get_zones):
+    url = _rrset_url(record_payload)
+    responses.add(responses.GET, url, json=json.loads(rrset_exists_two_records), status=200)
+    responses.add(responses.PUT, url, json={}, status=200)
+
+    _GCoreClient(token='123').del_txt_record(
+        record_payload['domain'], record_payload['record_name'], record_payload['record_content'])
+
+    methods = [c.request.method for c in responses.calls]
+    assert 'DELETE' not in methods
+    put = [c for c in responses.calls if c.request.method == 'PUT'][0]
+    assert json.loads(put.request.body) == {
+        'resource_records': [{'content': ['coexisting content'], 'enabled': True}], 'ttl': 300}
+
+
+@responses.activate
+def test_del_txt_record_deletes_rrset_when_last_value(record_payload, mock_auth, mock_get_zones, mock_del_record):
+    url = _rrset_url(record_payload)
+    responses.add(responses.GET, url, status=200, json={
+        'resource_records': [{'content': [record_payload['record_content']], 'enabled': True}], 'ttl': 300})
+
+    _GCoreClient(token='123').del_txt_record(
+        record_payload['domain'], record_payload['record_name'], record_payload['record_content'])
+
+    methods = [c.request.method for c in responses.calls]
+    assert 'DELETE' in methods and 'PUT' not in methods
+
+
+@responses.activate
+def test_del_txt_record_value_absent_is_noop(record_payload, mock_auth, mock_get_zones):
+    url = _rrset_url(record_payload)
+    responses.add(responses.GET, url, status=200, json={
+        'resource_records': [{'content': ['someone else'], 'enabled': True}], 'ttl': 300})
+
+    _GCoreClient(token='123').del_txt_record(
+        record_payload['domain'], record_payload['record_name'], record_payload['record_content'])
+
+    methods = [c.request.method for c in responses.calls]
+    assert 'DELETE' not in methods and 'PUT' not in methods
+
+
+def test_cleanup_passes_validation_value():
+    from unittest import mock
+    from certbot_dns_gcore.dns_gcore import Authenticator
+    auth = Authenticator.__new__(Authenticator)
+    client = mock.Mock()
+    with mock.patch.object(Authenticator, '_get_client', return_value=client):
+        auth._cleanup('example.com', '_acme-challenge.example.com', 'my-challenge')
+    client.del_txt_record.assert_called_once_with('example.com', '_acme-challenge.example.com', 'my-challenge')
